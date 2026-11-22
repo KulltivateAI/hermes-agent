@@ -2259,7 +2259,17 @@ def _tick_spawn_budget(
                 "limiting to at most 1 new worker this tick"
             )
             spawn_budget = 1
+    # Per-tick start cap (G204): however much concurrency headroom exists, one
+    # tick starts at most MAX_SPAWNS_PER_TICK workers across all lanes, so a
+    # release of many ready tasks ramps up over several ticks instead of a
+    # burst. Concurrency caps (max_spawn / max_in_progress) are unchanged.
+    if spawn_budget is None or spawn_budget > MAX_SPAWNS_PER_TICK:
+        spawn_budget = MAX_SPAWNS_PER_TICK
     return True, spawn_budget
+
+
+# G204: most new workers a single dispatcher tick may start (ready + review).
+MAX_SPAWNS_PER_TICK = 2
 
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
