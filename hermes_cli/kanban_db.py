@@ -3329,15 +3329,25 @@ def request_review(
             # routes on this field, and it already refuses a handoff that
             # carries no implementer provenance.
             implementer = None
+            arow = None
             if trow["current_run_id"] is not None:
                 arow = conn.execute(
-                    "SELECT profile FROM task_runs WHERE id = ?",
-                    (trow["current_run_id"],),
+                    "SELECT profile, status FROM task_runs WHERE id = ? AND task_id = ?",
+                    (trow["current_run_id"], task_id),
                 ).fetchone()
                 implementer = arow["profile"] if arow else None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
+            # A run-fenced, successful handoff to a different profile makes
+            # the implementer's last error stale for reviewer dispatch. Keep
+            # the card's circuit-breaker streak and durable run history intact.
+            # Operator/synthetic handoffs are not evidence of a successful retry.
+            if (expected_run_id is not None and trow["status"] == "running"
+                    and trow["claim_lock"] is not None and arow is not None
+                    and arow["status"] == "running" and arow["profile"] == trow["assignee"]
+                    and implementer and reviewer and implementer != reviewer):
+                assignee_sql += ", last_failure_error = NULL"
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
                 *(() if reviewer is None else (reviewer,)), task_id,

@@ -847,6 +847,38 @@ def test_complete_task_persists_scratch_artifacts_before_cleanup(kanban_home):
     ]
 
 
+def test_successful_implementer_retry_does_not_auth_guard_reviewer(kanban_home):
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="retry then review", assignee="builder")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                         ("prior builder exited rate-limited (quota wall)", task_id))
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        run_id = claimed.current_run_id
+        assert run_id is not None
+        assert not kb.request_review(conn, task_id, reviewer="reviewer", expected_run_id=run_id + 1)
+        before = kb.get_task(conn, task_id)
+        assert before is not None and before.last_failure_error
+        assert kb.request_review(conn, task_id, reviewer="reviewer", expected_run_id=run_id)
+        assert kbd.check_respawn_guard(conn, task_id, lane="review") is None
+        handoff = kb.list_events(conn, task_id)[-1]
+        assert handoff.kind == "review_requested"
+        assert handoff.run_id == run_id
+        assert handoff.payload and handoff.payload["implementer"] == "builder"
+        assert kb.claim_review_task(conn, task_id, expect_assignee="reviewer") is not None
+
+
+def test_unclaimed_review_handoff_does_not_erase_auth_failure(kanban_home):
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="unclaimed", assignee="builder")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                         ("401 auth failed", task_id))
+        assert kb.request_review(conn, task_id, reviewer="reviewer")
+        assert kbd.check_respawn_guard(conn, task_id, lane="review") == "blocker_auth"
+
+
 def test_review_bound_handoff_preserves_declared_artifacts(kanban_home):
     """A review-bound card's declared files must outlive the reviewer's
     completion — that completion is what cleans the scratch workspace up."""
