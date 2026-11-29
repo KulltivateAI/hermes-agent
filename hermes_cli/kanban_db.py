@@ -3427,7 +3427,7 @@ def request_changes(
 
     with write_txn(conn):
         task_row = conn.execute(
-            "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, assignee, claim_lock, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if task_row is None:
             return False, "task not found"
@@ -3453,17 +3453,27 @@ def request_changes(
         new_status = _landing_status_after_parents(conn, task_id)
         # consecutive_failures deliberately PRESERVED: a review transition is
         # not evidence the pathology cleared; only complete_task resets it.
+        # Only a matching active reviewer run can retire its stale dispatch error.
+        returning_run = conn.execute(
+            "SELECT profile FROM task_runs WHERE id = ? AND task_id = ? AND status = 'running'",
+            (current_run_id, task_id),
+        ).fetchone() if expected_run_id is not None and task_row["claim_lock"] is not None else None
+        clear_error = bool(
+            returning_run is not None and reviewer and reviewer != implementer
+            and returning_run["profile"] == task_row["assignee"]
+        )
         cur = conn.execute(
             """
             UPDATE tasks
                SET status = ?,
                    assignee = COALESCE(?, assignee),
+                   last_failure_error = CASE WHEN ? THEN NULL ELSE last_failure_error END,
                    claim_lock = NULL,
                    claim_expires = NULL,
                    worker_pid = NULL, worker_started_at = NULL
              WHERE id = ? AND status = 'running' AND current_run_id = ?
             """,
-            (new_status, implementer, task_id, int(current_run_id)),
+            (new_status, implementer, clear_error, task_id, int(current_run_id)),
         )
         if cur.rowcount != 1:
             return False, "task changed during review handoff"

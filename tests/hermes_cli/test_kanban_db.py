@@ -851,7 +851,7 @@ def test_successful_implementer_retry_does_not_auth_guard_reviewer(kanban_home):
     with kbc.connect() as conn:
         task_id = kb.create_task(conn, title="retry then review", assignee="builder")
         with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+            conn.execute("UPDATE tasks SET last_failure_error = ?, consecutive_failures = 2 WHERE id = ?",
                          ("prior builder exited rate-limited (quota wall)", task_id))
         claimed = kb.claim_task(conn, task_id)
         assert claimed is not None
@@ -862,11 +862,31 @@ def test_successful_implementer_retry_does_not_auth_guard_reviewer(kanban_home):
         assert before is not None and before.last_failure_error
         assert kb.request_review(conn, task_id, reviewer="reviewer", expected_run_id=run_id)
         assert kbd.check_respawn_guard(conn, task_id, lane="review") is None
+        after = kb.get_task(conn, task_id)
+        assert after is not None and after.consecutive_failures == 2
         handoff = kb.list_events(conn, task_id)[-1]
         assert handoff.kind == "review_requested"
         assert handoff.run_id == run_id
         assert handoff.payload and handoff.payload["implementer"] == "builder"
         assert kb.claim_review_task(conn, task_id, expect_assignee="reviewer") is not None
+
+
+def test_successful_reviewer_retry_does_not_auth_guard_implementer(kanban_home):
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="review retry then request changes", assignee="builder")
+        builder = kb.claim_task(conn, task_id)
+        assert builder is not None and builder.current_run_id is not None
+        assert kb.request_review(conn, task_id, reviewer="reviewer", expected_run_id=builder.current_run_id)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET last_failure_error = ?, consecutive_failures = 2 WHERE id = ?",
+                         ("prior reviewer exited rate-limited (quota wall)", task_id))
+        review = kb.claim_review_task(conn, task_id, expect_assignee="reviewer")
+        assert review is not None and review.current_run_id is not None
+        assert kb.request_changes(conn, task_id, reason="revise existing PR", expected_run_id=review.current_run_id + 1)[0] is False
+        assert kb.request_changes(conn, task_id, reason="revise existing PR", expected_run_id=review.current_run_id) == (True, "builder")
+        assert kbd.check_respawn_guard(conn, task_id, lane="ready") is None
+        after = kb.get_task(conn, task_id)
+        assert after is not None and after.consecutive_failures == 2
 
 
 def test_unclaimed_review_handoff_does_not_erase_auth_failure(kanban_home):

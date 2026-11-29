@@ -47,7 +47,6 @@ RATE_LIMIT_EXIT_CODE = 75  # KANBAN_RATE_LIMIT_EXIT_CODE — documented worker e
 MAX_TICKS = 6  # a healthy rate-limited card is done on tick 3; the rest prove "forever"
 
 
-
 # fake provider -----------------------------------------------------------------------------------
 
 
