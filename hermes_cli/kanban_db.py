@@ -3580,6 +3580,7 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
 def unblock_task(
     conn: sqlite3.Connection, task_id: str, *, resume_pr: bool = False,
     note: Optional[tuple[str, str]] = None,
+    expected_block: Optional[tuple[int, str, str, str]] = None,
 ) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first.
@@ -3592,11 +3593,33 @@ def unblock_task(
     accepted only from ``blocked``: returns False without any write for a
     ``scheduled`` (or otherwise non-blocked) card.
 
+    ``expected_block`` pins (event id, assignee, contract, published PR) for
+    automated wait releases. Superseded blocks are never released.
+
     ``note`` = ``(author, body)`` is recorded as a comment in the SAME
     transaction, after the status transition succeeds and before the
     ``unblocked`` event; a refused unblock writes neither."""
     now = int(time.time())
     with write_txn(conn):
+        if expected_block is not None:
+            event_id, assignee, contract, published = expected_block
+            row = conn.execute(
+                "SELECT 1 FROM tasks WHERE id=? AND status='blocked' AND assignee=? "
+                "AND completion_contract=? AND claim_lock IS NULL AND current_run_id IS NULL",
+                (task_id, assignee, contract),
+            ).fetchone()
+            event = conn.execute(
+                "SELECT id,kind FROM task_events WHERE task_id=? AND kind NOT IN "
+                "('commented','worker_result','heartbeat','pr_acceptance') ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if resume_pr or not row or not event or (event['id'], event['kind']) != (event_id, 'blocked'):
+                return False
+            binding = next((p for r in conn.execute(
+                "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC", (task_id,),
+            ) if (p := _json_dict(r['metadata']).get('published_pr'))), None)
+            if (binding or (contract if contract.startswith('https://github.com/') else None)) != published:
+                return False
         if resume_pr and _task_status(conn, task_id) != "blocked":
             return False
         resume_status = (

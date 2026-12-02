@@ -331,6 +331,8 @@ _SPECS = [
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
+        _arg("--if-block", nargs=4, metavar="VALUE",
+             help="Single-task conditional unblock: event ID, assignee, completion contract, PR URL."),
         _arg("--resume-pr", action="store_true",
              help="Operator intent: the released implementer continues the PR already linked on this "
                   "blocked card (lifts the duplicate-PR respawn guard). Blocked tasks only; never "
