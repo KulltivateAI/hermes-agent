@@ -2191,6 +2191,9 @@ def claim_task(
             )
             _append_event(conn, task_id, "claim_rejected", {"reason": "parents_not_done"})
             return None
+        from hermes_cli.kanban_revision_owner import revision_claim_conflicts
+        if revision_claim_conflicts(conn, task_id):
+            return None
         # Close a leaked prior run so the CAS below doesn't strand it.
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
