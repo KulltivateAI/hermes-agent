@@ -22,6 +22,12 @@ logger = logging.getLogger(__name__)
 
 _worker_process = False
 
+# Per-call receipt budget for an owner that is connected but not answering. A closed link is
+# reported at once by the reader, so this only bounds a stalled owner loop. Owner loop stalls of
+# 20-30 s under host load were observed (2026-12-01); a 20 s budget turned each one into a lost
+# turn and a crashed managed worker on every running card at once.
+RECEIPT_BUDGET_SECONDS = 120
+
 
 def is_worker_process():
     """A successful self-registration makes this interpreter compute-only.
@@ -194,7 +200,7 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                response = link.receive(RECEIPT_BUDGET_SECONDS)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()

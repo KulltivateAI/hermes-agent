@@ -219,7 +219,7 @@ def test_idle_broadcasts_past_the_receive_high_water_mark_keep_the_connection(ow
 
 
 def test_owner_stall_shorter_than_the_receipt_budget_does_not_fail_on_a_ping_deadline(owner, tmp_path, monkeypatch):
-    """The receipt budget (20 s) is the only per-call deadline: a library keepalive whose pong is held
+    """The receipt budget is the only per-call deadline: a library keepalive whose pong is held
     by the same stall must not close the connection first. The library defaults (20 s / 20 s) are
     scaled down so an inherited keepalive would fire inside the stall."""
     from websockets.sync import client
@@ -271,3 +271,27 @@ def test_an_owner_error_reply_keeps_the_connection_for_the_next_call(owner, tmp_
     assert rpc('worker.persist') == {'n': 2}
     assert owner.requests == ['fail', 'worker.persist']
     assert (owner.connections, owner.tickets) == (1, 1)
+
+
+def test_receipt_budget_outlasts_an_observed_owner_loop_stall():
+    """Owner loop stalls of 20-30 s were observed under host load; the budget must outlast them."""
+    from agent import runtime_session_store
+    assert runtime_session_store.RECEIPT_BUDGET_SECONDS >= 90
+
+
+def test_owner_stall_longer_than_the_old_fixed_budget_is_waited_out(owner, tmp_path, monkeypatch):
+    """Scaled: a stall past a short budget fails the call; the same stall inside the budget succeeds
+    on the same connection without a resend (the call is sent once and its reply awaited)."""
+    from agent import runtime_session_store
+    from agent.runtime_session_store import WorkerRPC
+    monkeypatch.setattr(runtime_session_store, 'RECEIPT_BUDGET_SECONDS', 0.5)
+    rpc = WorkerRPC(tmp_path)
+    assert rpc('worker.persist')['n'] == 1
+    with pytest.raises(TimeoutError, match='worker_receipt_timeout'):
+        rpc('stall', seconds=1.5)
+    time.sleep(1.6)
+    monkeypatch.setattr(runtime_session_store, 'RECEIPT_BUDGET_SECONDS', 3)
+    started = time.monotonic()
+    assert rpc('stall', seconds=1.5)['seconds'] == 1.5
+    assert time.monotonic() - started >= 1.4
+    assert owner.requests.count('stall') == 2
