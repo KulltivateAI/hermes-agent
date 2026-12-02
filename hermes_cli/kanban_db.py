@@ -3574,11 +3574,28 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *, resume_pr: bool = False,
+    note: Optional[tuple[str, str]] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    when that is where it left off), closing any leaked run first.
+
+    ``resume_pr`` is an explicit, opt-in operator signal that the released
+    implementer should continue the PR already linked on the card. It is
+    recorded as ``{"resume_pr": true}`` on the ``unblocked`` event, and only that
+    marked event lifts the dispatcher's ``active_pr`` respawn guard. Ordinary
+    unblocks (queue, CI-hold, date and scheduled releases) never carry it. It is
+    accepted only from ``blocked``: returns False without any write for a
+    ``scheduled`` (or otherwise non-blocked) card.
+
+    ``note`` = ``(author, body)`` is recorded as a comment in the SAME
+    transaction, after the status transition succeeds and before the
+    ``unblocked`` event; a refused unblock writes neither."""
     now = int(time.time())
     with write_txn(conn):
+        if resume_pr and _task_status(conn, task_id) != "blocked":
+            return False
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
@@ -3607,14 +3624,16 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
+        if note is not None:
+            add_comment(conn, task_id, note[0], note[1])
+        payload: Optional[dict[str, Any]] = (
+            {"status": new_status, "resume_status": resume_status}
+            if new_status != "ready" or resume_status != "ready"
+            else None
         )
+        if resume_pr:
+            payload = {**(payload or {}), "resume_pr": True}
+        _append_event(conn, task_id, "unblocked", payload)
         return True
 
 

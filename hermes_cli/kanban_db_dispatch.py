@@ -1571,7 +1571,7 @@ def check_respawn_guard(
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
+    PR, or an operator released it with an explicit ``resume_pr`` unblock). The review lane skips the last two: they are the *inputs* to a review
     handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
@@ -1644,6 +1644,14 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
+    #    The task's NEWEST ``unblocked`` event also lifts it, but only when it
+    #    carries the opt-in ``resume_pr`` payload (``kanban unblock --resume-pr``)
+    #    and is strictly after the PR comment: an operator deliberately released
+    #    a self-parked implementer (TIMEBOX, ROUND-LIMIT) to continue its linked
+    #    PR. This admits dispatch; it does not enforce which PR the run touches.
+    #    Plain unblocks are also written by automatic releasers (CI-hold,
+    #    WAIT-MERGE, date pings, scheduled wakes): they never lift the guard and
+    #    a later plain unblock supersedes an earlier opt-in.
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
@@ -1651,7 +1659,10 @@ def check_respawn_guard(
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')",
+                cols=", kind, payload", strict=True)):
+            return None
+        if _latest_unblock_resumes_pr(conn, task_id, max(pr_times)):
             return None
         return "active_pr"
 
@@ -1676,13 +1687,35 @@ def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, 
             yield t, row
 
 
+def _latest_unblock_resumes_pr(conn: sqlite3.Connection, task_id: str, since: int) -> bool:
+    """True only when the task's newest ``unblocked`` event (by insertion order)
+    is strictly after ``since`` and carries ``{"resume_pr": true}``. A later plain
+    unblock — e.g. an automatic WAIT-MERGE/CI release after the resumed run
+    blocked again — supersedes the earlier opt-in. Unreadable time or payload
+    fails closed."""
+    row = conn.execute(
+        "SELECT created_at, payload FROM task_events WHERE task_id = ? AND kind = 'unblocked' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    t = _kb._to_epoch(row["created_at"])
+    if t is None or t <= since:
+        return False
+    data = _kb._json_or(row["payload"], {})
+    return isinstance(data, dict) and data.get("resume_pr") is True
+
+
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
-    """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
-    a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
-    --reclaim``), an unassign, or the dispatcher's own
-    ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
-    the very implementer that opened the PR. Events without ``from`` (written
-    before it was recorded) are not trusted as handoffs — fail closed."""
+    """Decide whether a candidate event after the newest PR comment lifts ``active_pr``.
+
+    ``changes_requested`` / ``review_reopened`` always do (``unblocked`` is decided
+    separately by :func:`_latest_unblock_resumes_pr`). ``assigned`` does only when
+    it moves the card to a DIFFERENT profile: a no-op re-assign (dev→dev via
+    CLI/dashboard/``reassign --reclaim``), an unassign, or the dispatcher's own
+    ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for the
+    very implementer that opened the PR. Events without ``from`` (written before
+    it was recorded) are not trusted as handoffs — fail closed."""
     if kind != "assigned":
         return True
     data = _kb._json_or(payload, {})

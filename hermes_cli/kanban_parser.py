@@ -331,6 +331,11 @@ _SPECS = [
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
+        _arg("--resume-pr", action="store_true",
+             help="Operator intent: the released implementer continues the PR already linked on this "
+                  "blocked card (lifts the duplicate-PR respawn guard). Blocked tasks only; never "
+                  "for automatic/CI/date releases. Keep PR URLs out of the reason (a same-second "
+                  "PR comment keeps the guard)."),
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("request-review", [
         _TASK_ID,

@@ -535,6 +535,171 @@ def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
         assert kbd.check_respawn_guard(conn, closer_id) == "active_pr"
 
 
+def _pr_guard_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    monkeypatch.setattr(
+        cfgmod, "load_config", lambda *a, **k: {"kanban": {"review_dispatch": True}},
+    )
+
+
+_PR_COMMENT = "TIMEBOX: pushed https://github.com/example/repo/pull/58 head abc."
+
+
+def _self_parked_pr_card(conn, title: str = "revision PR #58") -> str:
+    """A real claim -> PR-URL comment -> worker block (TIMEBOX), comment backdated."""
+    tid = kb.create_task(conn, title=title, assignee="dev")
+    run = kb.claim_task(conn, tid)
+    assert run is not None
+    kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+    assert kb.block_task(conn, tid, reason="TIMEBOX", expected_run_id=run.current_run_id)
+    _backdate_comments(conn, tid)
+    return tid
+
+
+def test_active_pr_guard_lifts_only_for_explicit_resume_pr_unblock(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An operator ``unblock --resume-pr`` of a self-parked PR card admits
+    dispatch instead of guarding it for the whole PR window.
+
+    Observed live: a revision card pushed its PR, blocked on TIMEBOX with the PR
+    URL in its comment, was re-planned and unblocked by the coordinator, then
+    logged ``respawn_guarded active_pr`` every tick until a duplicate
+    replacement card was minted. A plain unblock of an identical card (what the
+    CI-hold / WAIT-MERGE / date releasers write) stays guarded, and a NEWER PR
+    comment after the resume unblock guards again.
+    """
+    _pr_guard_env(monkeypatch)
+    with kbc.connect() as conn:
+        resumed = _self_parked_pr_card(conn)
+        plain = _self_parked_pr_card(conn, title="automatic release PR #59")
+        # Never blocked/unblocked: a ready card whose own run linked a PR.
+        never_released = kb.create_task(conn, title="implementer own pr", assignee="dev")
+        kb.add_comment(conn, never_released, author="dev", body=_PR_COMMENT)
+        _backdate_comments(conn, never_released)
+
+        assert kb.unblock_task(conn, resumed, resume_pr=True) is True
+        assert kb.unblock_task(conn, plain) is True
+        assert kb.get_task(conn, resumed).status == "ready"
+        assert kb.get_task(conn, plain).status == "ready"
+        ev = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'unblocked'", (resumed,),
+        ).fetchone()
+        assert json.loads(ev["payload"]).get("resume_pr") is True
+
+        assert kbd.check_respawn_guard(conn, resumed) is None
+        assert kbd.check_respawn_guard(conn, plain) == "active_pr"
+        assert kbd.check_respawn_guard(conn, never_released) == "active_pr"
+
+        res = kbd.dispatch_once(conn, dry_run=True)
+        assert resumed in [s[0] for s in res.spawned]
+        guarded = dict(res.respawn_guarded)
+        assert guarded.get(plain) == "active_pr"
+        assert guarded.get(never_released) == "active_pr"
+
+        # Same-second tie between the PR comment and the resume unblock stays guarded.
+        tied = _self_parked_pr_card(conn, title="tied PR #60")
+        assert kb.unblock_task(conn, tied, resume_pr=True) is True
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET created_at = (SELECT MAX(created_at) FROM task_comments "
+                "WHERE task_id = ?) WHERE task_id = ? AND kind = 'unblocked'", (tied, tied),
+            )
+        assert kbd.check_respawn_guard(conn, tied) == "active_pr"
+
+        # A newer PR comment after the resume unblock (the resumed run's own) guards again.
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET created_at = created_at - 30 "
+                "WHERE task_id = ? AND kind = 'unblocked'", (resumed,),
+            )
+        kb.add_comment(conn, resumed, author="dev", body=_PR_COMMENT)
+        assert kbd.check_respawn_guard(conn, resumed) == "active_pr"
+
+
+def test_resume_pr_unblock_refused_for_scheduled_and_plain_scheduled_wake_stays_guarded(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scheduled wake is an automatic time release, not same-PR resume intent:
+    ``resume_pr`` is refused there without any write, and the plain wake of a
+    card with a recent PR comment keeps ``active_pr``."""
+    _pr_guard_env(monkeypatch)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="scheduled PR card", assignee="dev")
+        run = kb.claim_task(conn, tid)
+        assert run is not None
+        kb.add_comment(conn, tid, author="dev", body=_PR_COMMENT)
+        assert kb.schedule_task(conn, tid, reason="wait 2h", expected_run_id=run.current_run_id)
+        _backdate_comments(conn, tid)
+        events_before = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (tid,),
+        ).fetchone()[0]
+
+        assert kb.unblock_task(conn, tid, resume_pr=True) is False
+        assert kb.get_task(conn, tid).status == "scheduled"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ?", (tid,),
+        ).fetchone()[0] == events_before
+
+        assert kb.unblock_task(conn, tid) is True
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert dict(kbd.dispatch_once(conn, dry_run=True).respawn_guarded).get(tid) == "active_pr"
+
+
+def test_later_plain_unblock_supersedes_earlier_resume_pr_opt_in(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two cycles: resume_pr admits the first re-run; that run blocks again
+    (WAIT-MERGE on a sibling, no new PR URL) and an automatic plain unblock
+    releases it. The newest unblock is plain, so ``active_pr`` holds again."""
+    _pr_guard_env(monkeypatch)
+    with kbc.connect() as conn:
+        tid = _self_parked_pr_card(conn)
+        assert kb.unblock_task(conn, tid, resume_pr=True) is True
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+        run = kb.claim_task(conn, tid)
+        assert run is not None
+        # A different block kind than the first park, so the unblock-loop
+        # breaker (same-kind re-block -> triage) does not intercept the cycle.
+        assert kb.block_task(conn, tid, reason="WAIT-MERGE PR #59", kind="transient",
+                             expected_run_id=run.current_run_id)
+        assert kb.get_task(conn, tid).status == "blocked"
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET created_at = created_at - 20 "
+                "WHERE task_id = ? AND kind = 'unblocked'", (tid,),
+            )
+        assert kb.unblock_task(conn, tid) is True
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert dict(kbd.dispatch_once(conn, dry_run=True).respawn_guarded).get(tid) == "active_pr"
+
+
+
+def test_resume_pr_payload_must_be_literal_true(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only ``{"resume_pr": true}`` lifts: other ``unblocked`` payloads (phase
+    restore, truthy strings, malformed JSON) keep the guard (fail closed)."""
+    _pr_guard_env(monkeypatch)
+    for payload in ('{"status": "todo", "resume_status": "ready"}', '{"resume_pr": "yes"}',
+                    '{"resume_pr": 1}', 'not json', None):
+        with kbc.connect() as conn:
+            tid = _self_parked_pr_card(conn, title=f"payload {payload!r}")
+            assert kb.unblock_task(conn, tid) is True
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'unblocked'",
+                    (payload, tid),
+                )
+            assert kbd.check_respawn_guard(conn, tid) == "active_pr", payload
+
+
 def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

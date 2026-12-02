@@ -1026,10 +1026,18 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
+    resume_pr = bool(getattr(args, "resume_pr", False))
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
-        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+        if resume_pr:
+            # Status check, reason comment and marked event commit together; a
+            # refused --resume-pr writes nothing.
+            note = (author, f"UNBLOCK: {reason}") if reason else None
+            op = lambda tid: kb.unblock_task(conn, tid, resume_pr=True, note=note)
+        else:
+            op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{' (resume PR)' if resume_pr else ''}{suffix}",
+                           lambda tid: (f"cannot unblock {tid} with --resume-pr (only a blocked task)" if resume_pr
+                                        else f"cannot unblock {tid} (not blocked/scheduled?)"))
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:

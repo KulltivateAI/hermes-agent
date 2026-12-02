@@ -293,3 +293,71 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_run_slash_unblock_resume_pr_records_opt_in_and_refuses_scheduled(kanban_home):
+    """``unblock --resume-pr`` writes the explicit resume marker for a blocked
+    card; it refuses a scheduled card; plain ``unblock`` writes no marker."""
+    with kbc.connect_closing() as conn:
+        blocked = kb.create_task(conn, title="blocked", assignee="dev")
+        plain = kb.create_task(conn, title="plain", assignee="dev")
+        sched = kb.create_task(conn, title="scheduled", assignee="dev")
+        assert kb.block_task(conn, blocked, reason="TIMEBOX")
+        assert kb.block_task(conn, plain, reason="CI-PENDING")
+        assert kb.schedule_task(conn, sched, reason="later")
+
+    out = kc.run_slash(f"unblock --resume-pr {blocked}")
+    assert "resume PR" in out
+    kc.run_slash(f"unblock {plain}")
+    refused = kc.run_slash(f"unblock --resume-pr {sched}")
+    assert "only a blocked task" in refused
+
+    with kbc.connect_closing() as conn:
+        def payload(tid):
+            row = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'unblocked'", (tid,),
+            ).fetchone()
+            return None if row is None else (json.loads(row["payload"]) if row["payload"] else {})
+        assert payload(blocked) == {"resume_pr": True}
+        assert payload(plain) == {}
+        assert payload(sched) is None
+        assert kb.get_task(conn, sched).status == "scheduled"
+
+
+def test_run_slash_refused_resume_pr_with_reason_writes_nothing(kanban_home):
+    """A refused ``--resume-pr`` with ``--reason`` writes no comment and no event
+    (scheduled card; and a ready card just admitted by a successful opt-in, whose
+    guard must not be re-armed by a PR URL in the refused reason). A successful
+    one records the reason comment before the marked ``unblocked`` event."""
+    with kbc.connect_closing() as conn:
+        sched = kb.create_task(conn, title="scheduled", assignee="dev")
+        ok = kb.create_task(conn, title="blocked", assignee="dev")
+        assert kb.schedule_task(conn, sched, reason="later")
+        assert kb.block_task(conn, ok, reason="TIMEBOX")
+
+    def counts(conn, tid):
+        c = conn.execute("SELECT COUNT(*) FROM task_comments WHERE task_id = ?", (tid,)).fetchone()[0]
+        e = conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id = ?", (tid,)).fetchone()[0]
+        return c, e
+
+    with kbc.connect_closing() as conn:
+        before_sched = counts(conn, sched)
+    url = "https://github.com/example/repo/pull/58"
+    assert "only a blocked task" in kc.run_slash(f"unblock --resume-pr --reason 'resume {url}' {sched}")
+
+    assert "resume PR" in kc.run_slash(f"unblock --resume-pr --reason 'continue the linked PR' {ok}")
+    with kbc.connect_closing() as conn:
+        assert counts(conn, sched) == before_sched
+        rows = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('commented', 'unblocked') "
+            "ORDER BY id", (ok,),
+        ).fetchall()
+        assert [r["kind"] for r in rows][-2:] == ["commented", "unblocked"]
+        assert json.loads(rows[-1]["payload"]).get("resume_pr") is True
+        body = conn.execute("SELECT body FROM task_comments WHERE task_id = ?", (ok,)).fetchone()["body"]
+        assert body == "UNBLOCK: continue the linked PR"
+        before_ok = counts(conn, ok)
+
+    assert "only a blocked task" in kc.run_slash(f"unblock --resume-pr --reason 'again {url}' {ok}")
+    with kbc.connect_closing() as conn:
+        assert counts(conn, ok) == before_ok
