@@ -134,15 +134,17 @@ def test_other_repo_legacy_return_does_not_conflict(held):
     assert kb.claim_task(conn, legacy) is not None
 
 
-@pytest.mark.parametrize('mode', ['operator-summary', 'reopen', 'reopen-launch-failure'])
+@pytest.mark.parametrize('mode', ['operator-summary', 'operator-summary-active', 'reopen', 'reopen-launch-failure'])
 def test_only_claimed_handoff_reserves_pr_on_review_reopen(held, mode):
     url = resume.pr_url({'pr': 5058})
     owner = kb.create_task(held, title='owner', assignee=WORKER,
                            idempotency_key='revision:5058:t_000000ab:12', completion_contract=url)
     sibling = kb.create_task(held, title='sibling', assignee=WORKER,
                              idempotency_key='revision:5058:t_000000cd:13', completion_contract=url)
-    if mode == 'operator-summary':
+    if mode.startswith('operator-summary'):
         assert kb.request_review(held, owner, reviewer='kull-verify', summary='manual handoff')
+        if mode.endswith('-active'):
+            assert kb.claim_review_task(held, owner) is not None
         assert kb.claim_task(held, sibling) is not None
         return
     builder = kb.claim_task(held, owner)

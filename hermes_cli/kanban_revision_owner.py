@@ -73,7 +73,9 @@ def revision_claim_conflicts(conn, task_id):
                                    and sibling['outcome'] not in (None, 'completed', 'changes_requested'))
             reviewing = (sibling['status'] == 'review' and sibling['builder_claimed']
                          and (sibling['outcome'] == 'review_requested' or retrying_review))
-            if active or reviewing:
+            # An active reviewer is not an author; require a claimed builder
+            # handoff before using that review to reserve the PR.
+            if (active and (not review_claim or sibling['builder_claimed'])) or reviewing:
                 if sibling['id'] != task_id:
                     return True
             elif (sibling['status'] == 'ready' and sibling['builder_claimed']
