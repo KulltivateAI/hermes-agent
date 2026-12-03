@@ -331,6 +331,8 @@ _SPECS = [
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
+        _arg("--if-block", nargs=4, metavar="VALUE",
+             help="Single-task conditional unblock: event ID, assignee, completion contract, PR URL."),
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("request-review", [
         _TASK_ID,

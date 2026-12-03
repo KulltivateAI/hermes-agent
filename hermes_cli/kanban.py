@@ -1018,6 +1018,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
+    import re
+
     if os.environ.get("HERMES_KANBAN_TASK"):
         return _err("kanban unblock is orchestrator-only; workers must hand off their assigned task")
     ids, rc = _require_ids(args)
@@ -1026,10 +1028,24 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
+    resume_pr = bool(getattr(args, "resume_pr", False))
+    guard = getattr(args, "if_block", None)
+    expected = None
+    if guard is not None:
+        if resume_pr or len(ids) != 1 or not re.fullmatch(r"[1-9][0-9]{0,17}", guard[0]):
+            return _err("--if-block requires one task and a valid event id; incompatible with --resume-pr")
+        expected = (int(guard[0]), guard[1], guard[2], guard[3])
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
-        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+        if resume_pr or expected is not None:
+            # Status check, reason comment and marked event commit together; a
+            # refused --resume-pr writes nothing.
+            note = (author, f"UNBLOCK: {reason}") if reason and author else None
+            op = lambda tid: kb.unblock_task(conn, tid, resume_pr=resume_pr, note=note, expected_block=expected)
+        else:
+            op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{' (resume PR)' if resume_pr else ''}{suffix}",
+                           lambda tid: (f"cannot unblock {tid} with --resume-pr (only a blocked task)" if resume_pr
+                                        else f"cannot unblock {tid} (not blocked/scheduled?)"))
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
