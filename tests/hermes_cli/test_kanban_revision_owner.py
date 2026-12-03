@@ -134,6 +134,33 @@ def test_other_repo_legacy_return_does_not_conflict(held):
     assert kb.claim_task(conn, legacy) is not None
 
 
+@pytest.mark.parametrize('mode', ['operator-summary', 'reopen', 'reopen-launch-failure'])
+def test_only_claimed_handoff_reserves_pr_on_review_reopen(held, mode):
+    url = resume.pr_url({'pr': 5058})
+    owner = kb.create_task(held, title='owner', assignee=WORKER,
+                           idempotency_key='revision:5058:t_000000ab:12', completion_contract=url)
+    sibling = kb.create_task(held, title='sibling', assignee=WORKER,
+                             idempotency_key='revision:5058:t_000000cd:13', completion_contract=url)
+    if mode == 'operator-summary':
+        assert kb.request_review(held, owner, reviewer='kull-verify', summary='manual handoff')
+        assert kb.claim_task(held, sibling) is not None
+        return
+    builder = kb.claim_task(held, owner)
+    assert builder is not None
+    assert kb.request_review(held, owner, expected_run_id=builder.current_run_id,
+                             reviewer='kull-verify', metadata={'published_pr': url})
+    assert kb.reopen_review_task(held, owner)
+    if mode == 'reopen-launch-failure':
+        assert kb.claim_task(held, owner) is not None
+        assert not dispatch._record_task_failure(
+            held, owner, 'failed launch', outcome='spawn_failed',
+            release_claim=True, end_run=True, failure_limit=10,
+        )
+    with kbc.connect_closing() as other:
+        assert kb.claim_task(other, sibling) is None
+        assert kb.claim_task(other, owner) is not None
+
+
 def test_oversized_pr_token_does_not_abort_claim(held):
     task = kb.create_task(held, title='legacy', assignee=WORKER,
                           idempotency_key=f"revision:{'9' * 4301}:t_000000ab:12",

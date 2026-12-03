@@ -29,6 +29,12 @@ def revision_claim_conflicts(conn, task_id):
             "r.id AS run_id, r.outcome, r.status AS run_status, "
             "ret.id AS return_id, ret.outcome AS return_outcome, "
             "rr.id AS handoff_run_id, rr.metadata AS handoff, "
+            "EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=rr.id "
+            "AND e.kind='claimed' AND CASE WHEN json_valid(e.payload) THEN "
+            "COALESCE(json_extract(e.payload,'$.source_status'),'ready')='ready' ELSE 0 END) AS builder_claimed, "
+            "EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.kind='review_reopened' "
+            "AND e.id > (SELECT MAX(bound.id) FROM task_events bound WHERE bound.task_id=t.id "
+            "AND bound.run_id=ret.id AND bound.kind IN ('claimed','review_requested'))) AS reopened, "
             "(SELECT e.payload FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
             "AND e.kind='claimed' ORDER BY e.id DESC LIMIT 1) AS latest_claim "
             "FROM tasks t LEFT JOIN task_runs r ON r.id = "
@@ -65,11 +71,13 @@ def revision_claim_conflicts(conn, task_id):
                 retrying_review = (sibling['run_id'] > sibling['handoff_run_id']
                                    and review_claim
                                    and sibling['outcome'] not in (None, 'completed', 'changes_requested'))
-            reviewing = sibling['status'] == 'review' and (sibling['outcome'] == 'review_requested' or retrying_review)
+            reviewing = (sibling['status'] == 'review' and sibling['builder_claimed']
+                         and (sibling['outcome'] == 'review_requested' or retrying_review))
             if active or reviewing:
                 if sibling['id'] != task_id:
                     return True
-            elif sibling['status'] == 'ready' and sibling['return_outcome'] == 'changes_requested':
+            elif (sibling['status'] == 'ready' and sibling['builder_claimed']
+                  and (sibling['return_outcome'] == 'changes_requested' or sibling['reopened'])):
                 # A failed launch performed no revision work. A retry must
                 # retain the preceding review-return reservation.
                 returned.append((sibling['return_id'], sibling['id']))
