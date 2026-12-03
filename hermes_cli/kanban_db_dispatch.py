@@ -2096,10 +2096,16 @@ def _tick_spawn_budget(
 
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
+    # Within the same priority band, finish acknowledged review work before
+    # starting more. Do not outrank a higher-priority incident or change caps.
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
-        f"WHERE status = '{status}' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        "SELECT t.id, t.assignee FROM tasks t "
+        "WHERE t.status = ? AND t.claim_lock IS NULL "
+        "ORDER BY t.priority DESC, CASE WHEN ? = 'ready' AND "
+        "(SELECT r.outcome FROM task_runs r WHERE r.task_id=t.id "
+        "AND r.outcome IS NOT 'spawn_failed' ORDER BY r.id DESC LIMIT 1) "
+        "= 'changes_requested' THEN 0 ELSE 1 END, t.created_at ASC, t.id ASC",
+        (status, status),
     ).fetchall()
 
 
