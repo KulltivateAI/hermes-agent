@@ -4,6 +4,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -40,6 +41,12 @@ class Model(BaseHTTPRequestHandler):
         finish = 'stop'
         if messages and not body.get('tools'):
             message['content'] = json.dumps({'verdict': 'done', 'reason': 'Owned acceptance satisfied'})
+        elif self.server.observe and messages and (not has_result or messages[-1].get('tool_call_id') == 'describe'):
+            name, args, call_id = ('tool_call', {'calls': [{'name': 'observe_claim', 'arguments': {}}]}, 'observe') if has_result else (
+                'tool_describe', {'names': ['observe_claim']}, 'describe')
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [{'index': 0, 'id': call_id,
+                       'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]}
+            finish = 'tool_calls'
         elif messages and (not has_result or messages[-1]['role'] == 'user'):
             continuation = has_result
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'index': 0, 'id': 'owned-complete',
@@ -66,6 +73,7 @@ def main():
     os.environ['HERMES_KANBAN_HOME'] = str(home)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     peer.requests = []
+    peer.observe = os.environ.get('KANBAN_PROBE_CLAIM') == '1'
     peer.mode = os.environ.get('KANBAN_PROBE_MODE', 'complete')
     peer.blocked, peer.release = threading.Event(), threading.Event()
     threading.Thread(target=peer.serve_forever, daemon=True).start()
@@ -83,6 +91,10 @@ def main():
         'platform_toolsets': {'cli': ['terminal', 'file']},
         'terminal': {'backend': 'local'}, 'agent': {'api_max_retries': 1}, 'kanban': {'dispatch_in_gateway': False},
         'hooks': {'post_tool_call': [{'command': f'{sys.executable} {hook}'}]}}
+    if peer.observe:
+        shutil.copytree(Path(__file__).with_name('claim_observer'), home / 'plugins' / 'claim-observer')
+        cfg['plugins'] = {'enabled': ['claim-observer']}
+        cfg['platform_toolsets']['cli'].append('claim_observer')
     (home / 'config.yaml').write_text(json.dumps(cfg), encoding='utf-8')
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
@@ -186,6 +198,11 @@ def main():
                 receipt['admissions'] = db.execute('SELECT count(*) FROM session_admissions').fetchone()[0]
             with closing(connect(board='owned')) as conn:
                 receipt['task_status'] = kb.get_task(conn, tid).status
+                if peer.observe:
+                    seen = conn.execute("SELECT body FROM task_comments WHERE task_id=? AND author='observer'", (tid,)).fetchall()
+                    bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' ORDER BY id LIMIT 1", (tid,)).fetchone()
+                    assert len(seen) == 1 and json.loads(seen[0][0]) == {'pid': json.loads(bound[0])['pid'], 'session_id': sid}
+                    receipt['observed_claim'] = True
             wire = json.dumps(peer.requests)
             turns = [r for r in peer.requests if r.get('tools')]
             prefixes = [json.dumps([m for m in r['messages'] if m['role'] in {'system', 'developer'}]) for r in turns]

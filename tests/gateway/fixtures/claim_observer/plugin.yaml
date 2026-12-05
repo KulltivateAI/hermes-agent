@@ -1,0 +1,5 @@
+name: claim-observer
+version: "1.0"
+description: Observe the owning interpreter on a disposable Kanban board.
+provides_tools:
+  - observe_claim
